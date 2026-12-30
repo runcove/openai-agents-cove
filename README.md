@@ -33,8 +33,8 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
-Once a version is released, `pip install runcove-openai-agents` installs it. Until then, install it from a
-clone, as below.
+`pip install runcove-openai-agents` installs the newest version on the [releases page](https://github.com/runcove/openai-agents-cove/releases).
+If that page is still empty, or to try the example below, install from a clone.
 
 ## Try it
 
@@ -42,7 +42,7 @@ This works on Linux and on Macs with Apple silicon (macOS 13 or newer). You need
 Python that comes with macOS is older: get a new one from [python.org](https://www.python.org/downloads/) or with
 `brew install python`.
 
-**1. Install.** From a clone, in this README's folder:
+**1. Install.** From a clone of [the repository](https://github.com/runcove/openai-agents-cove), in this README's folder:
 
 ```sh
 python3 --version
