@@ -1,0 +1,7 @@
+# Pinned toolchain for this adapter. requirements-dev.lock is the pin; its header has the command that makes it.
+openai-agents==0.28.0
+runcove-sdk==0.3.1
+mypy==2.3.1
+pytest==9.0.3
+ruff==0.16.9
+hatchling==1.32.4
