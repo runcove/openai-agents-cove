@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import os
 import re
 import secrets
@@ -33,6 +34,13 @@ RETRY_BUDGET_S = 30.0
 
 _SETTLED = ("running", "stopped", "paused", "hibernated", "failed", "deleted")
 _NAME_PREFIX = re.compile(r"[a-z0-9][a-z0-9-]{0,17}[a-z0-9]")
+_SYNC_PENDING = "sync pending to remote storage"
+"""Cove refuses a start or a wake while it still stores the disk of a VM that it stopped or
+hibernated a moment ago. The code is the same as for a VM in another state, but the text always ends
+so, also when another host of the cluster refuses. When more follows, somebody has to do something
+first, and waiting does not help."""
+_WAKE_TRIES = 2
+"""So often may Cove refuse to wake a VM that still sleeps a moment later."""
 _NAME_TRIES = 3
 _LATE_CREATE_S = 2.0
 ANSWER_TIMEOUT_S = 120.0
@@ -76,18 +84,25 @@ class NotAwake(CoveError):
         super().__init__(f"the VM was paused and could not be woken, so this did not run: {why}")
 
 
+class NotReady(CoveError):
+    """The VM did not get where it should be in time."""
+
+
 def may_have_run(exc: CoveError) -> bool:
     """Whether a command may have started, although no exit code came back."""
     return not (isinstance(exc, NotAwake) or (isinstance(exc, CoveAPIError) and exc.status < 500))
 
 
-async def when_free(call: Callable[[], Awaitable[T]], *, unavailable: bool = False) -> T:
+async def when_free(
+    call: Callable[[], Awaitable[T]], *, unavailable: bool = False, until: float = math.inf
+) -> T:
     """Run ``call``, waiting and trying again while the server says it is busy.
 
     A 429 is refused before anything happens, so it is always safe to repeat. A 503 is repeated
-    only when ``unavailable`` is set, which is for calls that do no harm when they run twice.
+    only when ``unavailable`` is set, which is for calls that do no harm when they run twice. It
+    waits no longer than ``until`` on the monotonic clock.
     """
-    deadline = time.monotonic() + RETRY_BUDGET_S
+    deadline = min(time.monotonic() + RETRY_BUDGET_S, until)
     delay = 0.5
     while True:
         try:
@@ -154,29 +169,58 @@ async def revive_vm(
 
     Cove pauses a VM that has been idle. With ``stopped=False`` only that is undone: a VM that
     someone stopped stays stopped. A caller that is cancelled leaves no VM running that was stopped.
+    When Cove refuses to start or wake it, its error is passed on. All of this ends after
+    ``ready_timeout`` seconds.
     """
     calls = {"paused": cove.vms.resume, "hibernated": cove.vms.wake}
     if stopped:
         calls["stopped"] = cove.vms.start
     started = False
+    deadline = time.monotonic() + ready_timeout
+    refusal: ConflictError | None = None
+    refusals = 0
+
+    async def settle(states: tuple[str, ...]) -> str:
+        return await _wait(cove, name, states, ready_timeout, deadline)
+
     try:
-        state = await _wait(cove, name, _SETTLED, ready_timeout)
-        if call := calls.get(state):
+        state = await settle(_SETTLED)
+        while call := calls.get(state):
             started = state == "stopped"
+            answer_in = min(ANSWER_TIMEOUT_S, max(1.0, deadline - time.monotonic()))
             try:
-                await when_free(lambda: call(name, timeout=ANSWER_TIMEOUT_S))
+                await when_free(
+                    lambda call=call, t=answer_in: call(name, timeout=t),  # type: ignore[misc]
+                    until=deadline,
+                )
+                refusal = None
             except ConflictError as exc:
                 if exc.code != "invalid_state_transition":
                     raise  # no room for it, or no quota: the VM stays as it is
                 started = False  # something else has just done it; the wait below finds out
+                refusal = exc
+                if state in ("stopped", "hibernated"):  # or Cove will not start or wake this VM
+                    refused = state
+                    pending = exc.message.endswith(_SYNC_PENDING)
+                    refusals += not pending
+                    left = max(0.0, deadline - time.monotonic())
+                    await _sleep(min(2.0 if pending else 1.0, left))
+                    state = await settle(_SETTLED)
+                    for_good = not pending and state == refused and refusals >= _WAKE_TRIES
+                    if state in calls and (for_good or time.monotonic() >= deadline):
+                        raise
+                    continue
             ends = ("running", "failed", "deleted") + (() if stopped else ("stopped",))
-            state = await _wait(cove, name, ends, ready_timeout)
+            state = await settle(ends)
+            break
     except NotFoundError:
         return False
     except asyncio.CancelledError:
         if started:
             await stop_vm(cove, name)
         raise
+    except NotReady as exc:
+        raise refusal or exc from None  # why Cove refused says more
     if state == "failed":
         logger.warning("Cove VM %s has failed; leaving it for you to look at", name)
     return state == "running"
@@ -235,17 +279,28 @@ async def _finish(work: Awaitable[None]) -> None:
         raise
 
 
-async def _wait(cove: AsyncCoveClient, name: str, states: tuple[str, ...], timeout: float) -> str:
-    """Poll until the VM is in one of ``states``, whatever the connection does."""
-    deadline = time.monotonic() + timeout
+async def _wait(
+    cove: AsyncCoveClient,
+    name: str,
+    states: tuple[str, ...],
+    timeout: float,
+    deadline: float | None = None,
+) -> str:
+    """Poll until the VM is in one of ``states``, whatever the connection does.
+
+    With a ``deadline``, these are the last looks of a wait of ``timeout`` seconds that ends then.
+    """
+    if deadline is None:
+        deadline = time.monotonic() + timeout
     while True:
         try:
-            state = str((await cove.vms.get(name, timeout=15.0)).state)
+            look = min(15.0, max(1.0, deadline - time.monotonic()))
+            state = str((await cove.vms.get(name, timeout=look)).state)
             if state in states:
                 return state
             problem = f"it is {state}"
         except (CoveConnectionError, RateLimitError, UnavailableError) as exc:
             problem = str(exc)
         if time.monotonic() + 1.0 > deadline:
-            raise CoveError(f"VM {name} was not ready after {timeout:g} seconds ({problem})")
+            raise NotReady(f"VM {name} was not ready after {timeout:g} seconds ({problem})")
         await _sleep(1.0)

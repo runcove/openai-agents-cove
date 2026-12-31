@@ -5,13 +5,15 @@ from __future__ import annotations
 import asyncio
 import logging
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 from agents.sandbox import Manifest
 from agents.sandbox.entries import File
-from agents.sandbox.errors import WorkspaceArchiveReadError, WorkspaceStartError
+from agents.sandbox.errors import ExecTransportError, WorkspaceArchiveReadError, WorkspaceStartError
 from agents.sandbox.snapshot import LocalSnapshotSpec, NoopSnapshotSpec
+from conftest import NO_WAKE
 from cove_sdk import ConflictError, CoveConfigError, CoveError, RateLimitError, ServerError
 from stand_in import StandInCove
 
@@ -375,15 +377,161 @@ async def test_a_start_refused_for_want_of_room_says_so_at_once(
     assert waits == [] and vm.state == state
 
 
+async def test_a_vm_that_cove_will_not_wake_is_told_at_once_in_its_words(
+    server: StandInCove, client: CoveSandboxClient, waits: list[float]
+) -> None:
+    session = await client.create(options=Options(ready_timeout_s=3.0))
+    (vm,) = server.vms.values()
+    vm.state, vm.no_wake = "hibernated", NO_WAKE
+    waits.clear()
+    with pytest.raises(ConflictError) as refused:
+        await client.resume(session.state)
+    assert NO_WAKE in str(refused.value) and waits == [1.0, 1.0]
+    with pytest.raises(ExecTransportError) as caught:
+        await session.exec("true")
+    assert NO_WAKE in str(caught.value) and "did not run" in str(caught.value)
+    assert vm.state == "hibernated" and not server.deleted
+    assert sum(call.path.endswith("/wake") for call in server.calls) == 4
+
+
+@pytest.mark.parametrize("state", ["stopped", "hibernated"])
+async def test_a_vm_whose_disk_cove_still_stores_is_waited_for(
+    server: StandInCove, client: CoveSandboxClient, waits: list[float], state: str
+) -> None:
+    session = await client.create()
+    (vm,) = server.vms.values()
+    vm.state, vm.sync_pending = state, 4
+    waits.clear()
+    await client.resume(session.state)
+    assert vm.state == "running" and vm.sync_pending == 0
+    assert waits[:4] == [2.0] * 4
+
+
+@pytest.mark.parametrize("state", ["stopped", "hibernated"])
+async def test_a_disk_that_cove_does_not_get_stored_ends_at_the_limit_in_its_words(
+    server: StandInCove, client: CoveSandboxClient, waits: list[float], state: str
+) -> None:
+    session = await client.create(options=Options(ready_timeout_s=3.0))
+    (vm,) = server.vms.values()
+    vm.state, vm.sync_pending = state, 10**9
+    with pytest.raises(ConflictError, match="sync pending to remote storage"):
+        await client.resume(session.state)
+    assert len(waits) > 2 and vm.state == state
+
+
+@pytest.mark.parametrize("state", ["stopped", "hibernated"])
+async def test_a_disk_that_waits_for_a_missing_image_is_no_short_wait(
+    server: StandInCove, client: CoveSandboxClient, waits: list[float], state: str
+) -> None:
+    session = await client.create()
+    (vm,) = server.vms.values()
+    vm.state = state
+    vm.no_wake = (
+        "conflict: VM mine: sync pending to remote storage: the image it was made from (img) "
+        "cannot be found or used here now; try again once it is back"
+    )
+    waits.clear()
+    with pytest.raises(ConflictError, match="once it is back"):
+        await client.resume(session.state)
+    assert waits == [1.0, 1.0] and vm.state == state
+
+
+async def test_a_vm_that_changes_at_the_second_refusal_is_given_up_too(
+    server: StandInCove, client: CoveSandboxClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session = await client.create()
+    (vm,) = server.vms.values()
+    vm.state, vm.no_wake = "hibernated", NO_WAKE
+    looks = 0
+
+    async def sleep(_seconds: float) -> None:
+        nonlocal looks
+        looks += 1
+        assert looks < 10, "it goes on for good"
+        if looks == 2:  # just after the second refusal
+            vm.state = "stopped"
+
+    monkeypatch.setattr(_vm, "_sleep", sleep)
+    with pytest.raises(ConflictError) as refused:
+        await client.resume(session.state)
+    assert NO_WAKE in str(refused.value) and looks == 3 and vm.state == "stopped"
+
+
+@pytest.mark.parametrize("why", [NO_WAKE, "conflict: VM x: sync pending to remote storage"])
+@pytest.mark.parametrize("on_its_way", [0, 100, 1000])
+async def test_nothing_goes_on_past_the_limit(
+    server: StandInCove,
+    client: CoveSandboxClient,
+    monkeypatch: pytest.MonkeyPatch,
+    on_its_way: int,
+    why: str,
+) -> None:
+    """After every refusal the VM moves on, for so many seconds, to the other state of rest."""
+    session = await client.create()  # its limit is 300 seconds
+    (vm,) = server.vms.values()
+    vm.state, vm.no_wake = "hibernated", why
+    now = 0.0
+    refused = 0
+    rests: list[tuple[float, str]] = []
+
+    async def sleep(seconds: float) -> None:
+        nonlocal now, refused
+        now += seconds
+        assert now < 2000, "it goes on for good"
+        tries = sum(call.path.endswith(("/start", "/wake")) for call in server.calls)
+        if tries > refused:
+            refused = tries
+            rests[:] = [(now + on_its_way, "stopped" if tries % 2 else "hibernated")]
+            vm.state = "hibernating"
+        if rests and now >= rests[0][0]:
+            vm.state = rests.pop()[1]
+
+    monkeypatch.setattr(_vm, "_sleep", sleep)
+    monkeypatch.setattr(_vm, "time", SimpleNamespace(monotonic=lambda: now))
+    with pytest.raises(ConflictError) as caught:
+        await client.resume(session.state)
+    assert why in str(caught.value)
+    assert 295 <= now <= 300
+
+
+async def test_a_wake_that_was_accepted_is_not_reported_as_refused(
+    server: StandInCove, client: CoveSandboxClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session = await client.create(options=Options(ready_timeout_s=3.0))
+    (vm,) = server.vms.values()
+    vm.state = "hibernated"
+    server.fail_next("POST", "/wake", 409, "invalid_state_transition")
+    wake = client._cove.vms.wake
+
+    async def slow_wake(name: str, **options: Any) -> None:
+        await wake(name, **options)
+        vm.state = "waking"
+
+    monkeypatch.setattr(client._cove.vms, "wake", slow_wake)
+    with pytest.raises(CoveError, match=r"not ready after 3 seconds \(it is waking\)"):
+        await client.resume(session.state)
+
+
+@pytest.mark.parametrize("state", ["stopped", "hibernated"])
 async def test_a_start_that_someone_else_was_quicker_with_is_fine(
+    server: StandInCove, client: CoveSandboxClient, state: str
+) -> None:
+    session = await client.create()
+    (vm,) = server.vms.values()
+    vm.state = state
+    server.start_first = True
+    await client.resume(session.state)
+    assert vm.state == "running"
+
+
+async def test_a_wake_refused_once_is_tried_again(
     server: StandInCove, client: CoveSandboxClient
 ) -> None:
     session = await client.create()
     (vm,) = server.vms.values()
-    vm.state = "stopped"
-    server.start_first = True
-    await client.resume(session.state)
-    assert vm.state == "running"
+    vm.state = "hibernated"
+    server.fail_next("POST", "/wake", 409, "invalid_state_transition")
+    assert (await session.exec("echo x")).stdout == b"x\n"
 
 
 @pytest.mark.parametrize("state", ["stopped", "paused"])

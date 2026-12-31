@@ -9,6 +9,13 @@ from stand_in import StandInCove
 
 from runcove_openai_agents import CoveSandboxClient, _vm
 
+NO_WAKE = (
+    "the VM's maximum lifetime is over, so Cove would delete it, with its disk, within about a "
+    "minute of waking it. To keep it, first run "
+    "`cove expiry mine set --max-lifetime <duration, or never>`"
+)
+"""What Cove says of a hibernated VM that it will not wake."""
+
 
 @pytest.fixture
 def anyio_backend() -> str:

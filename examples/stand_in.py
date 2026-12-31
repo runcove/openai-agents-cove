@@ -41,6 +41,10 @@ class Vm:
     root: Path
     request: dict[str, Any]
     state: str = "creating"
+    no_wake: str = ""
+    """Why Cove will not start or wake it, in Cove's words."""
+    sync_pending: int = 0
+    """So many starts and wakes are refused because Cove still stores the disk."""
 
 
 @dataclass
@@ -70,7 +74,7 @@ class StandInCove:
     stop_after_resume: bool = False
     """Someone stops the VM just when it has been woken."""
     start_first: bool = False
-    """Someone starts the VM just before the next start arrives."""
+    """Someone starts or wakes the VM just before the next such call arrives."""
     hold_downloads: bool = False
     """Keep every download waiting, as a slow server does."""
     go_silent_after: str = ""
@@ -151,7 +155,13 @@ class StandInCove:
         if not action:
             return self._delete(vm) if request.method == "DELETE" else self._get(vm)
         if action == "stop" or action in _NEXT_STATE:
-            if self.start_first and action == "start":
+            if action in ("start", "wake") and vm.state == _NEXT_STATE[action] and vm.sync_pending:
+                vm.sync_pending -= 1
+                why = f"conflict: VM {vm.name}: sync pending to remote storage"
+                return _error(409, "invalid_state_transition", message=why)
+            if action in ("start", "wake") and vm.state == _NEXT_STATE[action] and vm.no_wake:
+                return _error(409, "invalid_state_transition", message=vm.no_wake)
+            if self.start_first and action in ("start", "wake"):
                 vm.state = "running"
             if vm.state != _NEXT_STATE.get(action, "running"):
                 return _error(409, "invalid_state_transition")
@@ -357,7 +367,8 @@ def _event(kind: str, data: object) -> bytes:
     return f"event: {kind}\ndata: {json.dumps(data)}\n\n".encode()
 
 
-def _error(status: int, code: str, headers: dict[str, str] | None = None) -> httpx.Response:
-    return httpx.Response(
-        status, json={"code": code, "message": code}, headers={**_HEADERS, **(headers or {})}
-    )
+def _error(
+    status: int, code: str, headers: dict[str, str] | None = None, message: str = ""
+) -> httpx.Response:
+    body = {"code": code, "message": message or code}
+    return httpx.Response(status, json=body, headers={**_HEADERS, **(headers or {})})

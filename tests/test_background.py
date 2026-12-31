@@ -25,15 +25,23 @@ async def session(server: StandInCove, client: CoveSandboxClient) -> AsyncIterat
 
 
 async def test_a_quick_command_is_finished_at_once(session: SandboxSession) -> None:
-    update = await session.pty_exec_start("echo hi; exit 4", yield_time_s=5)
+    update = await session.pty_exec_start("echo hi; exit 4", yield_time_s=30)
     assert (update.output, update.exit_code, update.process_id) == (b"hi\n", 4, None)
 
 
-async def test_a_slow_command_can_be_read_later(session: SandboxSession) -> None:
-    first = await session.pty_exec_start("echo one; sleep 1; echo two", yield_time_s=0.3)
-    assert first.output == b"one\n" and first.exit_code is None
-    assert first.process_id is not None
-    rest = await session.pty_write_stdin(session_id=first.process_id, chars="")
+async def test_a_slow_command_can_be_read_later(
+    server: StandInCove, session: SandboxSession
+) -> None:
+    command = "echo one; for i in $(seq 600); do [ -e go ] && break; sleep 0.1; done; echo two"
+    first = await session.pty_exec_start(command, yield_time_s=0.3)
+    assert first.exit_code is None and first.process_id is not None
+    output = first.output
+    while not output:  # a busy machine starts it late
+        output = (await session.pty_write_stdin(session_id=first.process_id, chars="")).output
+    assert output == b"one\n"
+    (vm,) = server.vms.values()
+    (vm.root / "workspace" / "go").touch()
+    rest = await session.pty_write_stdin(session_id=first.process_id, chars="", yield_time_s=30)
     assert (rest.output, rest.exit_code, rest.process_id) == (b"two\n", 0, None)
     with pytest.raises(PtySessionNotFoundError):
         await session.pty_write_stdin(session_id=first.process_id, chars="")
@@ -43,6 +51,7 @@ async def test_typing_is_refused_and_the_command_goes_on(
     server: StandInCove, session: SandboxSession
 ) -> None:
     first = await session.pty_exec_start("sleep 30", yield_time_s=0.3)
+    await server.until_running()
     assert first.process_id is not None
     update = await session.pty_write_stdin(session_id=first.process_id, chars="y\n")
     assert b"cannot type" in update.output and update.process_id == first.process_id
@@ -63,6 +72,7 @@ async def test_leaving_the_session_stops_what_still_runs(
 ) -> None:
     async with await client.create(snapshot=NoopSnapshotSpec()) as session:
         await session.pty_exec_start("sleep 30", yield_time_s=0.3)
+        await server.until_running()
         assert len(server.running) == 1
     assert not server.running
 

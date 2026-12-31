@@ -6,12 +6,14 @@ from typing import Any
 
 import pytest
 from agents import RunConfig, Runner, ToolCallOutputItem
+from agents.exceptions import UserError
 from agents.sandbox import SandboxAgent, SandboxRunConfig
 from agents.testing import ScriptedModel, assistant_message, function_call
+from conftest import NO_WAKE
 from openai.types.responses import ResponseCustomToolCall
 from stand_in import StandInCove
 
-from runcove_openai_agents import CoveSandboxClient
+from runcove_openai_agents import CoveSandboxClient, CoveSandboxClientOptions
 
 pytestmark = pytest.mark.anyio
 
@@ -71,6 +73,27 @@ async def test_a_run_whose_vm_pauses_goes_on(
     result = await Runner.run(agent, "go", run_config=config(client))
     assert result.final_output == "done"
     assert "\n6\n" in str(model.last_call).replace("\\n", "\n")
+
+
+async def test_a_run_ends_with_coves_words_when_the_vm_cannot_be_woken(
+    server: StandInCove, client: CoveSandboxClient
+) -> None:
+    class Hibernating(ScriptedModel):
+        async def get_response(self, *args: Any, **kwargs: Any) -> Any:
+            answer = await super().get_response(*args, **kwargs)
+            for vm in server.vms.values():
+                vm.state, vm.no_wake = "hibernated", NO_WAKE
+            return answer
+
+    call = function_call("exec_command", {"cmd": "true"}, call_id="1")
+    model = Hibernating([[call], [assistant_message("done")]])
+    agent = SandboxAgent(name="A", instructions="x", model=model)
+    options = CoveSandboxClientOptions(ready_timeout_s=3.0)
+    sandbox = SandboxRunConfig(client=client, options=options)
+    run = RunConfig(sandbox=sandbox, tracing_disabled=True)
+    with pytest.raises(UserError) as caught:
+        await Runner.run(agent, "go", run_config=run)
+    assert NO_WAKE in str(caught.value)
 
 
 async def test_a_model_is_told_that_a_tilde_does_not_work(
