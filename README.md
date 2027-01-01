@@ -33,8 +33,7 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
-`pip install runcove-openai-agents` installs the newest version on the [releases page](https://github.com/runcove/openai-agents-cove/releases).
-If that page is still empty, or to try the example below, install from a clone.
+`pip install runcove-openai-agents` installs it. To try the example below, install from a clone instead.
 
 ## Try it
 
