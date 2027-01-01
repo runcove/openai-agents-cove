@@ -75,13 +75,26 @@ The agent said: The total is 42. It is in report.txt.
 A small stand-in for a Cove server made that output, so no VM was involved. The adapter and the commands were real; the
 commands ran in a temporary folder on your machine.
 
-**3. Run it in a real VM.** You need the address of a Cove server and a key for it with five permissions:
-`vms:read`, `vms:write`, `vms:exec`, `files:read` and `files:write`. A key made with Cove's defaults has them. Put the
-key in a file that only you can read, then:
+**3. Run it in a real VM.** You need two things from a Cove server:
+
+- **The address of its API.** It is not the address of the web app. Ask whoever runs the server.
+- **A key** with five permissions: `vms:read`, `vms:write`, `vms:exec`, `files:read` and `files:write`. A key made with
+  Cove's defaults has them. With the `cove` command signed in to that server, this puts one that lasts 90 days in a file
+  that only you can read:
+
+  ```sh
+  cove login --reauth
+  (umask 077; cove --no-json key create --label my-agent --quiet > "$HOME/.cove-agent-key")
+  ```
+
+  The first line asks you to confirm in the browser. Without it, Cove may ask in the middle of the second, and its question
+  would end up in the file.
+
+Then:
 
 ```sh
 export COVE_API_URL="https://<cove-host>"
-export COVE_API_KEY_FILE="$HOME/<your-key-file>"
+export COVE_API_KEY_FILE="$HOME/.cove-agent-key"
 .venv/bin/python examples/sales_report.py --live
 ```
 
